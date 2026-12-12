@@ -89,7 +89,8 @@ class ShellTest(unittest.TestCase):
             url = f"http://127.0.0.1:{self.server.server_port}/health"
             result = xi.probe_home(url, secret)
             self.assertEqual(result["http_status"], 200)
-            self.assertEqual(result["status"], "ready")
+            self.assertEqual(result["reported_status"], "ready")
+            self.assertEqual(result["service_identity"], "unverified")
             self.assertNotIn("secret", result)
             self.assertEqual(_Handler.seen, [("/health", "Bearer " + "a" * 64)])
 
@@ -100,8 +101,24 @@ class ShellTest(unittest.TestCase):
             secret.chmod(0o600)
             result = xi.probe_home(f"http://127.0.0.1:{self.server.server_port}/redirect", secret)
             self.assertEqual(result["http_status"], 302)
-            self.assertFalse(result["verified"])
+            self.assertEqual(result["service_identity"], "unverified")
             self.assertEqual(len(_Handler.seen), 1)
+
+    def test_rejected_home_response_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            secret = Path(directory) / "mobile-session"
+            secret.write_text("a" * 64, encoding="ascii")
+            secret.chmod(0o600)
+            url = f"http://127.0.0.1:{self.server.server_port}/redirect"
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                code = xi.execute(["home", "status", "--url", url, "--token-file", str(secret)])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(output.getvalue())["http_status"], 302)
+
+    def test_explicit_token_file_required(self):
+        with self.assertRaises(ValueError):
+            xi.probe_home(f"http://127.0.0.1:{self.server.server_port}/health", None)
+        self.assertEqual(_Handler.seen, [])
 
     def test_symlink_and_world_readable_secret_refused(self):
         with tempfile.TemporaryDirectory() as directory:

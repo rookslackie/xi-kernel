@@ -29,7 +29,9 @@ Replace `PORT` with the port of your existing Home process; if it uses a
 different status path, supply that exact path. This shell does not assume the
 port, start Home, or write to its database. Only numeric loopback HTTP URLs
 are allowed. It rejects redirects and proxies, requires a private 0600
-pairing file, and prints only a small status vocabulary. The file is never
+pairing file, and prints only a small status vocabulary. An HTTP 200 response
+is reported as reachable with the service identity unverified; a rejected
+request exits nonzero. The file is never
 read by `xi status` or `xi shell` on startup. On your OneOS Play build, the
 APK's separate owner-selected file pairing flow remains unchanged.
 

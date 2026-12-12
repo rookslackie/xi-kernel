@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import stat
@@ -85,12 +86,12 @@ def _read_token(path):
         os.close(fd)
 
 
-def probe_home(url, token_file=None, timeout=3):
+def probe_home(url, token_file, timeout=3):
     """Read one explicitly selected local endpoint, without redirects or proxies."""
     _loopback_url(url)
-    headers = {"Accept": "application/json"}
-    if token_file is not None:
-        headers["Authorization"] = "Bearer " + _read_token(token_file)
+    if token_file is None:
+        raise ValueError("an existing private token file is required for this probe")
+    headers = {"Accept": "application/json", "Authorization": "Bearer " + _read_token(token_file)}
     opener = build_opener(ProxyHandler({}), RefuseRedirect(), HTTPHandler())
     request = Request(url, headers=headers, method="GET")
     try:
@@ -98,21 +99,28 @@ def probe_home(url, token_file=None, timeout=3):
             payload = response.read(4097)
             if len(payload) > 4096:
                 raise ValueError("Home response too large")
-            result = {"http_status": response.status, "url": url}
+            result = {"http_status": response.status, "url": url,
+                      "service_identity": "unverified"}
             try:
                 data = json.loads(payload)
             except (ValueError, UnicodeDecodeError):
                 data = None
             if isinstance(data, dict):
-                # Report only a small, nonsecret status vocabulary.
-                for key in ("status", "ok", "healthy", "version"):
-                    value = data.get(key)
-                    if isinstance(value, (str, bool, int)):
-                        result[key] = value
+                # A generic 200 response is not proof that Home is running.
+                # These are the server's own claims, bounded to avoid printing
+                # arbitrary data (including a reflected authorization token).
+                if data.get("status") in ("ok", "ready", "running", "healthy", "active", "degraded", "stopped"):
+                    result["reported_status"] = data["status"]
+                for key in ("ok", "healthy"):
+                    if isinstance(data.get(key), bool):
+                        result["reported_" + key] = data[key]
+                version = data.get("version")
+                if isinstance(version, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,32}", version):
+                    result["reported_version"] = version
             return result
     except HTTPError as exc:
         # HTTPError includes redirects rejected by RefuseRedirect.
-        return {"http_status": exc.code, "url": url, "verified": False}
+        return {"http_status": exc.code, "url": url, "service_identity": "unverified"}
 
 
 def parser():
@@ -125,7 +133,7 @@ def parser():
     home_sub = home.add_subparsers(dest="home_action", required=True)
     hs = home_sub.add_parser("status", help="Probe an authenticated local HTTP endpoint")
     hs.add_argument("--url", required=True, help="e.g. http://127.0.0.1:PORT/health")
-    hs.add_argument("--token-file", type=Path, help="the existing private mobile-session file")
+    hs.add_argument("--token-file", required=True, type=Path, help="the existing private mobile-session file")
     sub.add_parser("emulate", help="Run the compiled native kernel protocol emulator")
     sub.add_parser("qemu", help="Boot the experimental x86 kernel under QEMU")
     sub.add_parser("shell", help="Enter the Xi command prompt")
@@ -151,8 +159,9 @@ def execute(argv, allow_shell=True):
         return 0
     if args.action == "home":
         try:
-            print(json.dumps(probe_home(args.url, args.token_file), sort_keys=True))
-            return 0
+            result = probe_home(args.url, args.token_file)
+            print(json.dumps(result, sort_keys=True))
+            return 0 if 200 <= result["http_status"] < 300 else 1
         except (OSError, URLError, ValueError) as exc:
             print(f"Home unavailable: {exc}", file=sys.stderr)
             return 1
