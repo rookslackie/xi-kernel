@@ -110,10 +110,10 @@ class ShellTest(unittest.TestCase):
             secret.write_text("a" * 64, encoding="ascii")
             secret.chmod(0o600)
             url = f"http://127.0.0.1:{self.server.server_port}/redirect"
-            with contextlib.redirect_stdout(io.StringIO()) as output:
-                code = xi.execute(["home", "status", "--url", url, "--token-file", str(secret)])
+            with contextlib.redirect_stderr(io.StringIO()) as output:
+                code = xi.execute(["home", "probe", "--url", url, "--token-file", str(secret)])
             self.assertEqual(code, 1)
-            self.assertEqual(json.loads(output.getvalue())["http_status"], 302)
+            self.assertIn("HTTP 302", output.getvalue())
 
     def test_explicit_token_file_required(self):
         with self.assertRaises(ValueError):
