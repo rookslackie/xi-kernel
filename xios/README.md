@@ -17,8 +17,10 @@ python3 xios/xi.py shell
 ```
 
 At the `xi>` prompt, type `help`, `status`, `doctor`, `home`, `emulate`, `qemu`,
-or `exit`. The Xi user shell does not interpret arbitrary operating system
-commands. On the phone with the already paired Home engine running:
+or `exit`. Registered operational glyphs also execute directly there, for
+example `Ξ.Shell.Status()` and `Ξ.Home.Status()`. The Xi user shell does not
+interpret arbitrary operating system commands. On the phone with the already
+paired Home engine running:
 
 ```sh
 python3 xios/xi.py home status
@@ -27,6 +29,23 @@ python3 xios/xi.py home threads
 python3 xios/xi.py home new --title "Xi Home from the shell"
 python3 xios/xi.py home chat --thread 'home.record.ID_FROM_NEW' --model 'NAME_FROM_MODELS'
 ```
+
+The same Home operations are callable through executable glyphs:
+
+```sh
+python3 xios/xi.py glyph 'Ξ.Home.Status()'
+python3 xios/xi.py glyph 'Ξ.Home.Models()'
+python3 xios/xi.py glyph 'Ξ.Home.New("From the glyph shell")'
+python3 xios/xi.py glyph 'Ξ.Home.Turn("home.record.ID_FROM_NEW", "NAME_FROM_MODELS")'
+python3 xios/xi.py glyph 'Ξ.Home.Recover()'
+```
+
+The turn glyph asks for its prompt interactively. Registered glyphs are
+invocations of typed runtime functions, not labels for a separate manual
+command. Each call still uses Home's pairing, local model, revision and
+recovery contract. See [SYMBOLIC.md](SYMBOLIC.md) for the dialect map and
+execution semantics; other symbolic dialects are preserved without inventing
+XiOS command handlers for them.
 
 Paste the exact thread ID printed by `home new`, or select one from `home
 threads`. `home chat` asks for the prompt interactively, so it need not enter

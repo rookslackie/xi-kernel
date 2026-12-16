@@ -14,6 +14,7 @@ import sys
 
 from home_client import (HOME_PORT, HomeClient, HomeError, PendingStore,
                          _loopback_url, _read_token, probe_home)
+from glyph_runtime import GlyphError, execute as execute_glyph
 
 
 BOOTLAB = Path(__file__).resolve().parent / "bootlab"
@@ -67,6 +68,10 @@ def parser():
                          help="acknowledge that the earlier turn might still finish")
     probe = home_sub.add_parser("probe", parents=[common], help="Read a selected local route without identity claims")
     probe.add_argument("--url", required=True)
+    glyph = sub.add_parser("glyph", parents=[common], help="Execute a registered XiOS operational glyph")
+    glyph.add_argument("expression", help='for example Ξ.Home.Status() or Ξ.Home.New("title")')
+    glyph.add_argument("--accept-uncertainty", action="store_true",
+                       help="required for Ξ.Home.Release after an unresolved request")
     sub.add_parser("emulate", help="Run the native kernel protocol emulator")
     sub.add_parser("qemu", help="Boot the experimental x86 kernel under QEMU")
     sub.add_parser("shell", help="Enter the Xi command prompt")
@@ -130,6 +135,16 @@ def execute(argv, allow_shell=True):
         except (HomeError, OSError, ValueError) as exc:
             print(f"Home: {exc}", file=sys.stderr)
             return 1
+    if args.action == "glyph":
+        try:
+            result = execute_glyph(args.expression, port=args.port, token_file=args.token_file,
+                                   prompt_reader=input, shell_status=local_status,
+                                   accept_uncertainty=args.accept_uncertainty)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+        except (GlyphError, HomeError, OSError, ValueError) as exc:
+            print(f"Glyph: {exc}", file=sys.stderr)
+            return 1
     if args.action == "emulate":
         executable = BOOTLAB / "build" / "protocol-host"
         if not executable.is_file():
@@ -159,9 +174,12 @@ def execute(argv, allow_shell=True):
                 parser().print_help()
                 continue
             try:
-                words = shlex.split(line)
-                if words and words[0] != "shell":
-                    execute(words, allow_shell=False)
+                if line.strip().startswith("Ξ."):
+                    execute(["glyph", line.strip()], allow_shell=False)
+                else:
+                    words = shlex.split(line)
+                    if words and words[0] != "shell":
+                        execute(words, allow_shell=False)
             except ValueError as exc:
                 print(f"Input error: {exc}", file=sys.stderr)
     return 2

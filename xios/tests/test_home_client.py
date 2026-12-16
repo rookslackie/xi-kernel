@@ -2,15 +2,18 @@ import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from home_client import HomeClient, HomeError, PendingStore, _digest
+from glyph_runtime import GlyphError, parse
 import xi
 
 
@@ -201,6 +204,86 @@ class HomeClientTest(unittest.TestCase):
         self.assertEqual(self.client.recover(self.store)["state"], "committed")
         self.assertEqual(len(self.server.state["posts"]), posted)
         self.assertIsNone(self.store.read())
+
+    def _glyph(self, expression, *, accept_uncertainty=False):
+        argv = ["glyph", expression, "--port", str(self.server.server_port),
+                "--token-file", str(self.client.token_file)]
+        if accept_uncertainty:
+            argv.append("--accept-uncertainty")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = xi.execute(argv)
+        return code, json.loads(output.getvalue()) if code == 0 else None
+
+    def test_operational_glyph_executes_home_thread_and_local_turn(self):
+        with patch.dict(os.environ, {"XI_SHELL_STATE_DIR": str(self.store.directory)}):
+            code, status = self._glyph("Ξ.Home.Status()")
+            self.assertEqual(code, 0)
+            self.assertEqual(status["result"]["state"], "contract_matched")
+            code, opened = self._glyph('Ξ.Home.New("Glyph thread")')
+            self.assertEqual(code, 0)
+            thread_id = opened["result"]["thread_id"]
+            self.assertEqual(opened["effect"], "write")
+            expression = f'Ξ.Home.Turn("{thread_id}", "local:1b")'
+            with patch("builtins.input", return_value="A private turn"):
+                code, turn = self._glyph(expression)
+            self.assertEqual(code, 0)
+            self.assertEqual(turn["result"]["answer"], "Return: A private turn")
+            self.assertEqual(turn["result"]["revision"], 2)
+            self.assertEqual(self.server.state["posts"][-1]["home_tools"], False)
+            self.assertIsNone(self.store.read())
+            self.assertNotIn("A private turn", (self.store.directory / "decisions.jsonl").read_text()
+                             if (self.store.directory / "decisions.jsonl").exists() else "")
+
+    def test_glyph_lost_response_recovers_without_replay(self):
+        with patch.dict(os.environ, {"XI_SHELL_STATE_DIR": str(self.store.directory)}):
+            _, opened = self._glyph('Ξ.Home.New("Recovery glyph")')
+            thread_id = opened["result"]["thread_id"]
+            self.server.state["drop_next"] = True
+            with patch("builtins.input", return_value="hello"), contextlib.redirect_stderr(io.StringIO()):
+                code, _ = self._glyph(f'Ξ.Home.Chat("{thread_id}", "local:1b")')
+            self.assertEqual(code, 1)
+            self.assertNotIn("hello", self.store.path.read_text())
+            posted = len(self.server.state["posts"])
+            code, recovery = self._glyph("Ξ.Home.Recover()")
+            self.assertEqual(code, 0)
+            self.assertEqual(recovery["result"]["state"], "committed")
+            self.assertEqual(len(self.server.state["posts"]), posted)
+
+    def test_glyph_expression_is_strict_and_has_no_implicit_execution(self):
+        for expression in ('Ξ.Home.New(__import__("os").system("echo x"))',
+                           'Ξ.Home.New("title"); Ξ.Home.Turn()',
+                           'Ξ.Home.Unknown()', '⊚⟐⋈∞⋈⟐⊚',
+                           '𝚵.Home.Status()'):
+            with self.assertRaises(GlyphError):
+                parse(expression)
+        self.assertEqual(self.server.state["posts"], [])
+
+    def test_glyph_release_requires_explicit_owner_decision(self):
+        with patch.dict(os.environ, {"XI_SHELL_STATE_DIR": str(self.store.directory)}):
+            _, opened = self._glyph('Ξ.Home.New("Unresolved glyph")')
+            self.server.state["drop_before_commit"] = True
+            thread_id = opened["result"]["thread_id"]
+            with patch("builtins.input", return_value="hello"), contextlib.redirect_stderr(io.StringIO()):
+                code, _ = self._glyph(f'Ξ.Home.Turn("{thread_id}", "local:1b")')
+            self.assertEqual(code, 1)
+            request_id = self.store.read()["request_id"]
+            expression = f'Ξ.Home.Release("{request_id}")'
+            with contextlib.redirect_stderr(io.StringIO()):
+                code, _ = self._glyph(expression)
+            self.assertEqual(code, 1)
+            self.assertIsNotNone(self.store.read())
+            code, released = self._glyph(expression, accept_uncertainty=True)
+            self.assertEqual(code, 0)
+            self.assertEqual(released["result"]["state"], "owner_released_unresolved")
+            self.assertIsNone(self.store.read())
+
+    def test_direct_glyph_at_xi_prompt_executes(self):
+        with patch("builtins.input", side_effect=["Ξ.Shell.Status()", "exit"]), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            code = xi.execute(["shell"])
+        self.assertEqual(code, 0)
+        self.assertIn('"glyph": "Ξ.Shell.Status"', output.getvalue())
+        self.assertIn('"state": "executed"', output.getvalue())
 
 
 if __name__ == "__main__":
