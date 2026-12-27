@@ -179,6 +179,8 @@ class NativeHost:
                     raise Reject("invalid native chat schema", 502)
                 if not isinstance(output, str):
                     raise Reject("non-text chat output unsupported", 502)
+                if not output.strip():
+                    raise Reject("native model returned no visible answer (reasoning-only or exhausted budget)", 502)
             receipt = {"schema": SCHEMA, "event": secrets.token_hex(12),
                        "principal": principal, "model": model_id, "engine": model["engine"],
                        "capability": cap, "retention": retention, "status": "completed",
