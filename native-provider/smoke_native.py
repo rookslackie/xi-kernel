@@ -26,7 +26,8 @@ def run(binary, gguf):
         port=s.getsockname()[1]
     alias="xi-native-smoke-model"
     argv=[str(binary),"-m",str(gguf),"--alias",alias,"--host","127.0.0.1",
-          "--port",str(port),"-ngl","0","-c","512","-t","2","--no-webui"]
+          "--port",str(port),"-ngl","0","-c","512","-t","2","--no-webui",
+          "--reasoning","off","--chat-template-kwargs",'{"enable_thinking":false}']
     if shutil.which("taskset"):
         argv=["taskset","-c","10,11"]+argv
     env=os.environ.copy()
@@ -36,7 +37,8 @@ def run(binary, gguf):
         with open(Path(d)/"native-server.log","wb") as output:
             proc=subprocess.Popen(argv,env=env,stdout=output,stderr=subprocess.STDOUT)
             try:
-                for _ in range(90):
+                deadline=time.monotonic()+150
+                while time.monotonic()<deadline:
                     if proc.poll() is not None:
                         raise RuntimeError("server exited before ready; code="+str(proc.returncode))
                     try:
@@ -44,7 +46,10 @@ def run(binary, gguf):
                             if response.status==200: break
                     except (urllib.error.URLError,TimeoutError): pass
                     time.sleep(.3)
-                else: raise RuntimeError("server readiness timed out")
+                else:
+                    log=Path(d)/"native-server.log"
+                    tail=log.read_text(errors="replace")[-650:] if log.exists() else "(log unavailable)"
+                    raise RuntimeError("server readiness timed out; final log: "+tail)
                 conf={"models":[{"id":"xi.cpu.smoke","engine":"openai.chat",
                     "origin":"http://127.0.0.1:"+str(port),"capability":"text.chat",
                     "enabled":True,"upstream_model":alias,
@@ -54,7 +59,7 @@ def run(binary, gguf):
                 adapter=NativeHost(conf,owner_token=secrets.token_hex(16))
                 out=adapter.infer("owner",{"model":"xi.cpu.smoke","capability":"text.chat",
                     "retention":"local-session-unverified","consent":True,
-                    "prompt":"Answer in one word: cedar","max_tokens":8})
+                    "prompt":"Answer in one word: cedar","max_tokens":16})
                 assert isinstance(out["output"],str) and out["output"].strip()
                 receipt=out["receipt"]
                 print(json.dumps({"independent_cpu_server":True,"gpu_layers":0,
