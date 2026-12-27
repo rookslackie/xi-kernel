@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch
-from native_host import NativeHost, Reject, origin, sha
+from native_host import NativeHost, Reject, origin, sha, fetch
 WEIGHTS = "5e2a0b66e1f96c0fe383ed5c9ada30e4564eb266364ce132e9294bacdac84ce4"
 def config(engine="genesis.continue", enabled=True):
     model = dict(id="local.genesis.16m",engine=engine,origin="http://127.0.0.1:7451",
@@ -13,6 +13,24 @@ def request(prompt="⟐⋈⧂∴⊚ κ̄ 世界"):
     return dict(model="local.genesis.16m",capability="text.continue",
         retention="upstream-content-log",consent=True,prompt=prompt)
 class NativeTests(unittest.TestCase):
+    def test_local_upstream_redirect_cannot_escape(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        class R(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(307)
+                self.send_header("Location", "http://example.com/private")
+                self.end_headers()
+            def log_message(self, *args): pass
+        srv=HTTPServer(("127.0.0.1",0),R)
+        thread=threading.Thread(target=srv.serve_forever,daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(Reject) as ex:
+                fetch(f"http://127.0.0.1:{srv.server_port}/health")
+            self.assertEqual(ex.exception.status,502)
+        finally: srv.shutdown(); srv.server_close(); thread.join(timeout=2)
+
     def test_auth(self):
         host=NativeHost(config(),"secret")
         self.assertEqual(host.authenticate("Bearer secret"),"owner")
