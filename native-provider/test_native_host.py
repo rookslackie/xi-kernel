@@ -110,6 +110,19 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(f.call_args.args[1]["messages"],[{"role":"user","content":q["prompt"]}])
         with patch("native_host.fetch",return_value={"model":"wrong","choices":[{"message":{"content":"hi"}}]}):
             with self.assertRaises(Reject): host.infer("owner",q)
+    def test_reasoning_only_is_not_an_answer(self):
+        c=config("openai.chat")
+        c["models"][0].update(capability="text.chat",upstream_model="native-chat")
+        c["grants"][0]["capability"]="text.chat"
+        host=NativeHost(c)
+        q={**request(),"capability":"text.chat"}
+        with patch("native_host.fetch",return_value={"model":"native-chat",
+                    "choices":[{"message":{"content":"","reasoning_content":"private deliberation"}}]}):
+            with self.assertRaises(Reject) as e:
+                host.infer("owner",q)
+        self.assertEqual(e.exception.status,502)
+        self.assertNotIn("private deliberation",e.exception.message)
+
     def test_chat_zero_retention_requires_proof(self):
         c=config("openai.chat")
         c["models"][0].update(capability="text.chat",retention_modes=["none"])
