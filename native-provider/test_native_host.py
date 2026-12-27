@@ -44,6 +44,14 @@ class NativeTests(unittest.TestCase):
                            {"retention":"none"},{"fallback":True}):
             with self.assertRaises(Reject): host.infer("owner",{**request(),**patch_data})
         with self.assertRaises(Reject): host.infer("other",request())
+    def test_untrusted_unhashable_route_fields(self):
+        host=NativeHost(config())
+        for field in ("model", "capability", "retention"):
+            bad=request()
+            bad[field]=["untrusted", "list"]
+            with self.assertRaises(Reject):
+                host.infer("owner",bad)
+
     def test_no_wildcard(self):
         c=config(); c["grants"][0]["principal"]="*"
         with self.assertRaises(ValueError): NativeHost(c)
