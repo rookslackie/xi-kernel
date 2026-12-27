@@ -14,7 +14,7 @@ import urllib.request
 import urllib.error
 from native_host import NativeHost
 
-def run(binary, gguf):
+def run(binary, gguf, *, tessera_bridge=False):
     binary,gguf=Path(binary),Path(gguf)
     if not binary.is_file() or not os.access(binary,os.X_OK) or not gguf.is_file():
         raise RuntimeError("independent binary and GGUF must exist")
@@ -57,12 +57,26 @@ def run(binary, gguf):
                     "grants":[{"principal":"owner","model":"xi.cpu.smoke",
                        "capability":"text.chat","retention":"local-session-unverified"}]}
                 adapter=NativeHost(conf,owner_token=secrets.token_hex(16))
-                out=adapter.infer("owner",{"model":"xi.cpu.smoke","capability":"text.chat",
+                request={"model":"xi.cpu.smoke","capability":"text.chat",
                     "retention":"local-session-unverified","consent":True,
-                    "prompt":"Answer in one word: cedar","max_tokens":16})
+                    "prompt":"Answer in one word: cedar","max_tokens":16}
+                if tessera_bridge:
+                    from tessera_bridge import TesseraNativeBridge,GatewayIdentity
+                    def owner_ingress(credential):
+                        if credential != "local-test-credential":
+                            raise ValueError("unrecognized test ingress")
+                        return GatewayIdentity("owner",frozenset(("inference:invoke",)))
+                    request["source_atoms"]=["⟐","⋈","⧂","∴","⊚","unknown🌱"]
+                    request["state_path"]=[]
+                    out=TesseraNativeBridge(adapter,owner_ingress).dispatch("local-test-credential",request)
+                else:
+                    out=adapter.infer("owner",request)
                 assert isinstance(out["output"],str) and out["output"].strip()
                 receipt=out["receipt"]
+                assert not tessera_bridge or receipt["witness"]["codec"]=="TESSERA.v4"
                 print(json.dumps({"independent_cpu_server":True,"gpu_layers":0,
+                    "tessera_bridge":tessera_bridge,
+                    "tessera_witness":receipt.get("witness"),
                     "ollama_api_used":False,"checkpoint_bytes":gguf.stat().st_size,
                     "server_binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),
                     "output":out["output"][:120],
@@ -77,5 +91,6 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--binary",required=True)
     p.add_argument("--gguf",required=True)
+    p.add_argument("--tessera-bridge",action="store_true")
     a=p.parse_args()
-    run(a.binary,a.gguf)
+    run(a.binary,a.gguf,tessera_bridge=a.tessera_bridge)
