@@ -15,8 +15,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener, ProxyHandler
-from urllib.error import URLError
+from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
+from urllib.error import URLError, HTTPError
 
 SCHEMA = "Xi.Tessera.NativeProvider.v1"
 ENGINES = {"genesis.continue": "text.continue", "openai.chat": "text.chat"}
@@ -43,9 +43,13 @@ def origin(value):
         raise ValueError("native adapters accept exact 127.0.0.1 HTTP origins only")
     return "http://127.0.0.1:" + str(p.port)
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
 def fetch(url, data=None):
     body = None if data is None else canonical(data)
-    opener = build_opener(ProxyHandler({}))
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     request = Request(url, data=body, method="POST" if body is not None else "GET",
                       headers={"Content-Type": "application/json"} if body else {})
     try:
@@ -60,6 +64,8 @@ def fetch(url, data=None):
     except Reject:
         raise
     except (URLError, TimeoutError, OSError, ValueError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
         raise Reject("native upstream unavailable or malformed", 502) from exc
 
 class NativeHost:
