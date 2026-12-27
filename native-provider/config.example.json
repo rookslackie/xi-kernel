@@ -1,0 +1,18 @@
+{
+  "models": [{
+    "id": "local.genesis.16m",
+    "engine": "genesis.continue",
+    "origin": "http://127.0.0.1:7451",
+    "capability": "text.continue",
+    "enabled": false,
+    "retention_modes": ["upstream-content-log"],
+    "checkpoint_sha256": "5e2a0b66e1f96c0fe383ed5c9ada30e4564eb266364ce132e9294bacdac84ce4",
+    "max_inflight": 1
+  }],
+  "grants": [{
+    "principal": "owner",
+    "model": "local.genesis.16m",
+    "capability": "text.continue",
+    "retention": "upstream-content-log"
+  }]
+}
