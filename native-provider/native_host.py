@@ -124,6 +124,8 @@ class NativeHost:
         if not isinstance(req, dict) or req.get("consent") is not True:
             raise Reject("explicit per-turn consent required", 403)
         model_id, cap, retention = (req.get(k) for k in ("model", "capability", "retention"))
+        if not all(isinstance(v, str) and v for v in (model_id, cap, retention)):
+            raise Reject("model, capability and retention must be exact strings")
         if (principal, model_id, cap, retention) not in self.grants:
             raise Reject("exact route grant absent", 403)
         model = self.models[model_id]
