@@ -78,7 +78,7 @@ class XiTerminal:
         conn.execute("PRAGMA busy_timeout=8000")
         return conn
 
-    def reply(self,h,code,obj,content_type="application/json; charset=utf-8"):
+    def reply(self,h,code,obj,content_type="application/json; charset=utf-8",page_script_nonce=None):
         data=obj.encode() if isinstance(obj,str) else canonical(obj)
         h.send_response(code)
         h.send_header("Content-Type",content_type)
@@ -87,7 +87,11 @@ class XiTerminal:
         h.send_header("X-Content-Type-Options","nosniff")
         h.send_header("Referrer-Policy","no-referrer")
         h.send_header("X-Frame-Options","DENY")
-        h.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        csp="default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        if page_script_nonce is not None:
+            # Only the one approval form script may run; fetch stays on this origin.
+            csp += "; script-src 'nonce-"+page_script_nonce+"'; connect-src 'self'"
+        h.send_header("Content-Security-Policy",csp)
         h.end_headers()
         h.wfile.write(data)
 
@@ -154,23 +158,72 @@ file access, room administration, training, or cloud API spending.</p>
 <input type="hidden" name="fingerprint" value="HASH">
 <input type="hidden" name="nonce" value="NONCE">
 <button type="submit">Approve this device for 30 days</button></form>
-<p><small>Only approve a device you just initiated from your own terminal.</small></p></main>"""
-        page=page.replace("LABEL",html.escape(label)).replace("HASH",proof).replace("NONCE",nonce)
-        self.reply(h,200,page,"text/html; charset=utf-8")
+<p id="approval-result" role="status" aria-live="polite"></p>
+<p><small>Only approve a device you just initiated from your own terminal.</small></p></main>
+<script nonce="SCRIPT_NONCE">
+(() => {
+ const form = document.querySelector('form');
+ const status = document.getElementById('approval-result');
+ form.addEventListener('submit', async (event) => {
+   event.preventDefault();
+   const button = form.querySelector('button');
+   button.disabled = true;
+   status.textContent = 'Checking owner approval…';
+   try {
+     const values = new URLSearchParams(new FormData(form));
+     const intent = values.get('nonce');
+     const result = await fetch(form.action, {
+       method: 'POST',
+       mode: 'same-origin',
+       credentials: 'same-origin',
+       redirect: 'error',
+       headers: {
+         'Content-Type': 'application/x-www-form-urlencoded',
+         'X-Xi-Enrollment-Intent': intent
+       },
+       body: values.toString()
+     });
+     if (!result.ok) {
+       const err = await result.json().catch(() => ({error:'Device approval refused'}));
+       throw new Error(err.error || 'Device approval refused');
+     }
+     status.textContent = 'Ξ Device approved. Return to Termux and run xi-model.';
+     form.hidden = true;
+   } catch (err) {
+     status.textContent = String(err.message || 'Approval request failed');
+     button.disabled = false;
+   }
+ });
+})();
+</script>"""
+        script_nonce=secrets.token_urlsafe(24)
+        page=page.replace("LABEL",html.escape(label)).replace("HASH",proof).replace("SCRIPT_NONCE",script_nonce).replace("NONCE",nonce)
+        self.reply(h,200,page,"text/html; charset=utf-8",page_script_nonce=script_nonce)
 
     def enroll_confirm(self,h):
         self.owner(h)
         origin=h.headers.get("Origin","")
         fetch_site=h.headers.get("Sec-Fetch-Site","")
         referer=h.headers.get("Referer","")
-        if origin and origin not in (OWNER_ORIGIN,"http://localhost:7472","http://127.0.0.1:7472"):
-            raise Problem(403,"Cross-origin approval denied")
-        if fetch_site not in ("same-origin","none",""):
+        # The owner page submits a one-time nonce with an additional same-origin-only
+        # intent header. This is stronger than trusting an exact Origin spelling
+        # through WebView / Cloudflare rewrites, and is not available from a
+        # cross-origin HTML form. Keep cross-site submissions fail-closed.
+        if fetch_site=="cross-site":
             raise Problem(403,"Cross-site approval denied")
-        if not origin and not (fetch_site=="same-origin" or referer.startswith(OWNER_ORIGIN+"/")):
-            raise Problem(403,"Owner approval must originate from this Xi page")
         v=self.body(h,4096,form=True)
         fp,nonce=v.get("fingerprint",""),v.get("nonce","")
+        intent=h.headers.get("X-Xi-Enrollment-Intent","")
+        valid_intent=bool(intent and nonce and len(intent)<=128 and hmac.compare_digest(intent,nonce))
+        known_origin=origin in (OWNER_ORIGIN,"http://localhost:7472","http://127.0.0.1:7472")
+        legacy_same_origin=(known_origin and fetch_site in ("same-origin","none",""))
+        if not valid_intent and not legacy_same_origin:
+            raise Problem(403,"Same-origin approval proof required")
+        if fetch_site not in ("same-origin","same-site","none",""):
+            raise Problem(403,"Unrecognized browser request context")
+        # The owner credential, server-side one-time nonce, and intent header
+        # all remain required for the new browser path. No Table permissions
+        # are added to the device token.
         with LOCK,self.db() as c:
             record=c.execute("SELECT label,nonce,expires FROM pending WHERE fingerprint=?",(fp,)).fetchone()
             if not record or record[2]<time.time() or not hmac.compare_digest(record[1],nonce):
