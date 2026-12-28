@@ -95,6 +95,51 @@ class TestTermuxGateway(unittest.TestCase):
         ok=form_request(self.fp,nonce);self.s.handle(ok);self.assertEqual(ok.status,200)
         again=form_request(self.fp,nonce);self.s.handle(again);self.assertEqual(again.status,403)
 
+    def test_android_webview_origin_mismatch_with_nonce_bound_intent(self):
+        page=MiniHandler("GET","/xi-cli/enroll?fingerprint="+self.fp,owner=True)
+        self.s.handle(page)
+        self.assertEqual(page.status,200)
+        self.assertIn("mode: 'same-origin'",page.body)
+        self.assertIn("X-Xi-Enrollment-Intent",page.body)
+        import re
+        match=re.search(r'<script nonce="([^"]+)"',page.body)
+        self.assertIsNotNone(match)
+        self.assertIn("script-src 'nonce-"+match.group(1)+"'",page.out_headers["Content-Security-Policy"])
+        self.assertIn("connect-src 'self'",page.out_headers["Content-Security-Policy"])
+        self.assertNotIn("SCRIPT_NONCE",page.body)
+        with self.s.db() as c:
+            nonce=c.execute("SELECT nonce FROM pending WHERE fingerprint=?",(self.fp,)).fetchone()[0]
+        approval=form_request(self.fp,nonce)
+        approval.headers["Origin"]="null"
+        approval.headers["Sec-Fetch-Site"]="same-origin"
+        approval.headers["X-Xi-Enrollment-Intent"]=nonce
+        self.s.handle(approval)
+        self.assertEqual(approval.status,200)
+
+    def test_cross_site_rejected_even_with_nonce_and_intent(self):
+        page=MiniHandler("GET","/xi-cli/enroll?fingerprint="+self.fp,owner=True)
+        self.s.handle(page)
+        with self.s.db() as c:
+            nonce=c.execute("SELECT nonce FROM pending WHERE fingerprint=?",(self.fp,)).fetchone()[0]
+        approval=form_request(self.fp,nonce)
+        approval.headers["Origin"]="https://attacker.invalid"
+        approval.headers["Sec-Fetch-Site"]="cross-site"
+        approval.headers["X-Xi-Enrollment-Intent"]=nonce
+        self.s.handle(approval)
+        self.assertEqual(approval.status,403)
+
+    def test_forged_intent_does_not_approve(self):
+        page=MiniHandler("GET","/xi-cli/enroll?fingerprint="+self.fp,owner=True)
+        self.s.handle(page)
+        with self.s.db() as c:
+            nonce=c.execute("SELECT nonce FROM pending WHERE fingerprint=?",(self.fp,)).fetchone()[0]
+        approval=form_request(self.fp,nonce)
+        approval.headers["Origin"]="null"
+        approval.headers["Sec-Fetch-Site"]="same-origin"
+        approval.headers["X-Xi-Enrollment-Intent"]="incorrect"
+        self.s.handle(approval)
+        self.assertEqual(approval.status,403)
+
     def test_guest_denied(self):
         h=MiniHandler("GET","/xi-cli/enroll?fingerprint="+self.fp,owner=False)
         h.who="InvitedGuest"
