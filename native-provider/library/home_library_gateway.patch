@@ -1,0 +1,130 @@
+--- a/forge_gateway.py
++++ b/forge_gateway.py
+@@ -63,6 +63,10 @@
+ NATIVE_MODEL = "xi-native-coder-1.5b"
+ NATIVE_CHECKPOINT = "29d8c98fa6b098e200069bfb88b9508dc3e85586d20cba59f8dda9a808165104"
+ NATIVE_GGUF = Path("/opt/xi-native-serve/models/qwen2.5-coder-1.5b.gguf")
++XI_LIBRARY_ROOT = Path("/root/forgecore/tools/xi-native-model-library-20261230")
++XI_LIBRARY_SOURCE = XI_LIBRARY_ROOT / "xi_model_library.py"
++XI_LIBRARY_TEMPLATE = XI_LIBRARY_ROOT / "presence_template.json"
++XI_LIBRARY_WEIGHTS = Path("/usr/share/ollama/.ollama/models")
+ NATIVE_URL = "http://127.0.0.1:17886"
+ NATIVE_KEY = Path("/var/lib/xi-cli/native-worker.key")
+ MODEL_IDS = ("gemma:7b", "genesis:r2-current", "tessera:current", "genesis:r1-current", NATIVE_MODEL)
+@@ -111,6 +115,16 @@
+     model = body.get("model")
+     if model not in MODEL_IDS:
+         raise RequestError("Unknown model")
++    presence_role = body.get("xi_presence_role")
++    if presence_role is not None:
++        if model != NATIVE_MODEL:
++            raise RequestError("Xi presence-role binding requires an independently verified native model")
++        if type(presence_role) is not str or presence_role not in ("continuity", "forge", "nervous", "soma"):
++            raise RequestError("Choose a declared Xi presence role")
++        if body.get("xi_presence_consent") is not True:
++            raise RequestError("Explicit consent required for the selected Xi presence role")
++    elif body.get("xi_presence_consent") not in (None, False):
++        raise RequestError("Presence consent without a selected role is not a valid invocation")
+     if body.get("stream", False) is not False:
+         raise RequestError("This route returns one complete response")
+     messages = body.get("messages")
+@@ -271,6 +285,46 @@
+         self._preload_state = {"status": "not_started", "at": 0}
+         self.capsules = CapsuleReaders()
+         self._native_checkpoint_checked = None
++        self._xi_model_library = None
++
++    def xi_library(self):
++        # Source metadata is loaded on demand. No new listener, preload, inference
++        # request, model process, training job or user-context access happens here.
++        if self._xi_model_library is None:
++            module = module_from_file("xi_native_model_library_v1", str(XI_LIBRARY_SOURCE))
++            self._xi_model_library = module.ModelLibrary(XI_LIBRARY_WEIGHTS, XI_LIBRARY_TEMPLATE)
++        try:
++            # Exact pinned checkpoint and health are independently verified by
++            # the already-established native worker contract; no load occurs.
++            self.native_available()
++            ready = True
++        except (OSError, RuntimeError, ValueError, KeyError, urllib.error.URLError):
++            ready = False
++        return self._xi_model_library.snapshot(native_ready=ready)
++
++    def xi_library_manifest(self):
++        if self._xi_model_library is None:
++            self.xi_library()
++        return {"schema": "Xi.Presence.Declaration.v1",
++                "manifest": self._xi_model_library.template,
++                "sha256": self._xi_model_library.template_sha256,
++                "execution_authority": "none; model instructions are not a grant"}
++
++    def xi_library_plan(self, query):
++        if set(query) - {"model", "capability", "role", "intent"}:
++            raise RequestError("Unknown library plan parameter")
++        if any(len(values) != 1 or len(values[0]) > 200 for values in query.values()):
++            raise RequestError("Provide exactly one bounded value per plan parameter")
++        intent = query.get("intent", ["inspect"])[0]
++        if intent not in ("inspect", "explicit"):
++            raise RequestError("Choose inspect or explicit plan intent")
++        snapshot = self.xi_library()
++        return self._xi_model_library.resolve(
++            snapshot,
++            query.get("model", [""])[0],
++            query.get("capability", ["text.chat"])[0],
++            query.get("role", ["continuity"])[0],
++            explicit_consent=(intent == "explicit"))
+ 
+     def remote_genesis(self, path, payload=None, *, model="genesis:r1-current"):
+         if model not in GENESIS_ROUTES:
+@@ -555,6 +609,13 @@
+ 
+     def chat(self, body):
+         model, messages, maximum, temperature, seed = checked_request(body)
++        xi_role_plan = None
++        if body.get("xi_presence_role") is not None:
++            xi_role_plan = self.xi_library_plan({
++                "model": [model], "capability": ["text.chat"],
++                "role": [body["xi_presence_role"]], "intent": ["explicit"]})
++            if not xi_role_plan["eligible_for_existing_authenticated_queue"]:
++                raise RequestError("Xi Presence role not eligible under the current native route")
+         if not self._lock.acquire(blocking=False):
+             raise RequestError("Home is finishing a model turn; your next message has not been sent")
+         try:
+@@ -577,6 +638,15 @@
+                     if result.get("checkpoint_sha256") != route.sha256 or returned_model != model:
+                         raise RuntimeError("Genesis returned an unexpected checkpoint or model")
+                     content, metadata = result["text"], result
++            if xi_role_plan is not None:
++                metadata = {**metadata, "xi_presence": {
++                    "role": xi_role_plan["role"],
++                    "anchor": xi_role_plan["role_anchor"],
++                    "plan_sha256": xi_role_plan["plan_sha256"],
++                    "manifest_sha256": self._xi_model_library.template_sha256,
++                    "model_prompt_injected": False,
++                    "tool_authority_from_manifest": False,
++                    "status": "declared_and_witnessed"}}
+             return {"id": "home-" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()), "model": model,
+                     "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                     "metadata": metadata, "first_voice": {"protocol": PROTOCOL, "roles_sent": [m["role"] for m in messages], "system_messages": 0,
+@@ -724,6 +794,22 @@
+                     return self.reply(400, {"error": str(exc)})
+             if path in ("/models", "/v1/models"):
+                 return self.reply(200, gateway.models())
++            if path in ("/v1/library", "/v1/library/manifest", "/v1/library/plan"):
++                try:
++                    if path == "/v1/library":
++                        if raw_query:
++                            raise RequestError("Model library inventory accepts no query string")
++                        return self.reply(200, gateway.xi_library())
++                    if path == "/v1/library/manifest":
++                        if raw_query:
++                            raise RequestError("Manifest accepts no query string")
++                        return self.reply(200, gateway.xi_library_manifest())
++                    query = urllib.parse.parse_qs(raw_query, keep_blank_values=True)
++                    return self.reply(200, gateway.xi_library_plan(query))
++                except (RequestError, ValueError, TypeError) as exc:
++                    return self.reply(400, {"error": str(exc)[:250]})
++                except Exception as exc:
++                    return self.reply(503, {"error": "Xi model inventory unavailable; no models were started"})
+             if path in ("/capsules/search", "/capsules/read", "/capsules/traverse"):
+                 try:
+                     query = urllib.parse.parse_qs(raw_query, keep_blank_values=True)

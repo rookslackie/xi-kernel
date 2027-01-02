@@ -1,0 +1,155 @@
+--- a/forge_gateway.py
++++ b/forge_gateway.py
+@@ -1,9 +1,11 @@
+ #!/usr/bin/env python3
+ """Private Home model gateway. No system prompt, recall, or automatic greeting.
+ 
+-The two learned Xi models continue exact user bytes/tokens. Gemma uses its
+-original Ollama chat template after verifying it has no configured SYSTEM text.
+-This module owns no training jobs and does not alter existing model services.
++Genesis and Tessera retain their existing exact continuation paths. Gemma uses
++its inspected Ollama template; an optional independently served native GGUF
++chat model uses the already running Xi CPU worker, preserving upstream model
++provenance. No model or seat is renamed or automatically replaced. This gateway
++owns no training jobs and does not alter existing resident services.
+ """
+ from __future__ import annotations
+ 
+@@ -58,7 +60,12 @@
+                                       "2def3afd96fa80856de4fba5e8aa5ac1e66332e9b3f7d77b5d7d6354480706db",
+                                       7454, 38354176, 512, 12, 8, "current_completed"),
+ })
+-MODEL_IDS = ("gemma:7b", "genesis:r2-current", "tessera:current", "genesis:r1-current")
++NATIVE_MODEL = "xi-native-coder-1.5b"
++NATIVE_CHECKPOINT = "29d8c98fa6b098e200069bfb88b9508dc3e85586d20cba59f8dda9a808165104"
++NATIVE_GGUF = Path("/opt/xi-native-serve/models/qwen2.5-coder-1.5b.gguf")
++NATIVE_URL = "http://127.0.0.1:17886"
++NATIVE_KEY = Path("/var/lib/xi-cli/native-worker.key")
++MODEL_IDS = ("gemma:7b", "genesis:r2-current", "tessera:current", "genesis:r1-current", NATIVE_MODEL)
+ GEMMA_TEMPLATE = "<start_of_turn>user\n{{ if .System }}{{ .System }} {{ end }}{{ .Prompt }}<end_of_turn>\n<start_of_turn>model\n{{ .Response }}<end_of_turn>\n"
+ CAPSULE_READER = "/root/forgecore/xi_capsule_tools.py"
+ ARCHIVE_READER = "/root/forgecore/tools/xi-capsule-graph-anam/graph.py"
+@@ -263,6 +270,7 @@
+         self._preload_thread = None
+         self._preload_state = {"status": "not_started", "at": 0}
+         self.capsules = CapsuleReaders()
++        self._native_checkpoint_checked = None
+ 
+     def remote_genesis(self, path, payload=None, *, model="genesis:r1-current"):
+         if model not in GENESIS_ROUTES:
+@@ -322,17 +330,105 @@
+             self._tessera = (session, tokenizer)
+             return self._tessera
+ 
++    @staticmethod
++    def _native_json(route, payload=None, timeout=6):
++        if route not in ("/health", "/v1/models", "/v1/chat/completions"):
++            raise RequestError("Undeclared native inference route")
++        # The key is confined to the Forge loopback service, never returned to Home.
++        key = NATIVE_KEY.read_text(encoding="ascii").strip()
++        if len(key) < 32:
++            raise RuntimeError("Native model gateway key is not installed")
++        request = urllib.request.Request(NATIVE_URL + route,
++            data=None if payload is None else json_bytes(payload),
++            method="POST" if payload is not None else "GET",
++            headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
++        class _NoRedirect(urllib.request.HTTPRedirectHandler):
++            def redirect_request(self, *args, **kwargs):
++                return None
++        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
++        try:
++            with opener.open(request, timeout=timeout) as response:
++                raw = response.read(1_000_001)
++                if len(raw) > 1_000_000:
++                    raise RuntimeError("Native provider returned too many bytes")
++                result = json.loads(raw)
++        except urllib.error.HTTPError as exc:
++            exc.close()
++            raise RuntimeError("Native model returned an upstream error (HTTP " + str(exc.code) + ")") from None
++        if not isinstance(result, dict):
++            raise RuntimeError("Native provider returned an invalid JSON object")
++        return result
++
++    def native_available(self):
++        if not NATIVE_GGUF.is_file() or NATIVE_GGUF.is_symlink():
++            raise RuntimeError("Native GGUF not installed at the pinned Xi-vault path")
++        stat = NATIVE_GGUF.stat()
++        if stat.st_size != 986048576:
++            raise RuntimeError("Native model weight size changed")
++        fp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
++        if self._native_checkpoint_checked != fp:
++            checksum = hashlib.sha256()
++            with NATIVE_GGUF.open("rb") as model:
++                if model.read(4) != b"GGUF":
++                    raise RuntimeError("Native model weight header differs from GGUF")
++                model.seek(0)
++                while segment := model.read(8 * 1024 * 1024):
++                    checksum.update(segment)
++            if checksum.hexdigest() != NATIVE_CHECKPOINT:
++                raise RuntimeError("Native model checkpoint hash differs from the verified import")
++            self._native_checkpoint_checked = fp
++        health = self._native_json("/health", timeout=4)
++        if health.get("status") not in ("ok", "ready"):
++            raise RuntimeError("Native model worker is not ready")
++        registered = self._native_json("/v1/models", timeout=4)
++        listed = registered.get("data")
++        if not isinstance(listed, list) or not any(
++                isinstance(item, dict) and item.get("id") == NATIVE_MODEL
++                for item in listed):
++            raise RuntimeError("Native worker does not declare its expected model identity")
++        return {"checkpoint_sha256": NATIVE_CHECKPOINT, "base_checkpoint": "Qwen2.5-Coder 1.5B",
++                "backend": "Xi standalone llama.cpp CPU", "loaded": True,
++                "system_prompt": False, "tool_access": False,
++                "provenance": "upstream base weights; Xi owns the serving runtime, not the training authorship"}
++
++    def native_chat(self, messages, maximum, temperature, seed):
++        if maximum > 768:
++            raise RequestError("Native model currently supports a maximum of 768 output tokens")
++        # The durable Home job tracks this model call independently of Ollama.
++        self.native_available()
++        payload = {"model": NATIVE_MODEL, "messages": messages, "stream": False,
++                   "max_tokens": maximum, "temperature": temperature}
++        if seed is not None:
++            payload["seed"] = seed
++        result = self._native_json("/v1/chat/completions", payload, timeout=240)
++        if result.get("model") != NATIVE_MODEL:
++            raise RuntimeError("Native backend returned a different model")
++        try:
++            content = result["choices"][0]["message"]["content"]
++        except (TypeError, KeyError, IndexError):
++            raise RuntimeError("Native backend did not return a chat message") from None
++        if not isinstance(content, str) or not content.strip():
++            raise RuntimeError("Native model returned no visible reply")
++        return content, {"backend": "Xi standalone llama.cpp CPU",
++                         "checkpoint_sha256": NATIVE_CHECKPOINT,
++                         "source": "Qwen2.5-Coder 1.5B GGUF, upstream weights",
++                         "ollama_api_used": False,
++                         "tool_authority": False,
++                         "output_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()}
++
+     def models(self):
+         output = []
+         checks = {
+             "gemma:7b": self.gemma_ready,
+             "tessera:current": self.tessera_available,
++            NATIVE_MODEL: self.native_available,
+         }
+         names = {"gemma:7b": "Gemma · gemma:7b", "tessera:current": "Tessera · core run-v2",
++                 NATIVE_MODEL: "Xi native · Qwen2.5-Coder 1.5B CPU",
+                  **{model: route.name for model, route in GENESIS_ROUTES.items()}}
+         for model in MODEL_IDS:
+             route = GENESIS_ROUTES.get(model)
+-            item = {"id": model, "name": names[model], "object": "model", "owned_by": "local", "source": "Dell" if route else "ForgeCore", "mode": "conversation" if model == "gemma:7b" else "continuation", "ready": False}
++            item = {"id": model, "name": names[model], "object": "model", "owned_by": "local", "source": "Dell" if route else "ForgeCore", "mode": "conversation" if model in ("gemma:7b", NATIVE_MODEL) else "continuation", "ready": False}
+             try:
+                 metadata = self.remote_genesis("/health", model=model) if route else checks[model]()
+                 if route:
+@@ -464,6 +560,8 @@
+         try:
+             if model == "gemma:7b":
+                 content, metadata = self.gemma(messages, maximum, temperature, seed)
++            elif model == NATIVE_MODEL:
++                content, metadata = self.native_chat(messages, maximum, temperature, seed)
+             else:
+                 # Explicitly carried conversation is the exact concatenation of
+                 # user/model text. There are no invented labels or separators.
